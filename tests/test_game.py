@@ -181,3 +181,38 @@ def test_shared_event_and_publish(client,monkeypatch):
     assert action('unpublish').json()['published'] is False
     assert student.get('/api/leaderboard').status_code==403
     student.close()
+
+
+def test_admin_reset_and_delete(client,monkeypatch):
+    monkeypatch.setattr(game_app,'EVENT_CONTROLLED',True)
+    student=TestClient(game_app.app)
+    reg=setup_team(student,'Reset Crew')
+    st=reg['csrf']; token=client.get('/api/hello').json()['csrf']
+    token=client.post('/api/admin/login',json={'password':'testing-admin-password'},headers={'x-csrf-token':token}).json()['csrf']
+    h={'x-csrf-token':token}
+    def action(name):return client.post('/api/admin/event',json={'action':name},headers=h)
+    def reset(remove=False,confirmation='RESET'):return client.post('/api/admin/reset',json={'delete_teams':remove,'confirmation':confirmation},headers=h)
+    def delete(tid):return client.post('/api/admin/delete-team',json={'team_id':tid,'confirmation':'DELETE'},headers=h)
+    assert student.post('/api/admin/reset',json={'confirmation':'RESET'},headers={'x-csrf-token':st}).status_code==403
+    assert student.post('/api/admin/delete-team',json={'team_id':1,'confirmation':'DELETE'},headers={'x-csrf-token':st}).status_code==403
+    assert reset(confirmation='wrong').status_code==400
+    assert client.post('/api/admin/reset',json={'confirmation':'RESET'}).status_code==403
+    assert action('start').status_code==200
+    assert reset().status_code==409 and delete(1).status_code==409
+    assert student.post('/api/submit',json={'stage':0,'answers':{}},headers={'x-csrf-token':st}).status_code==200
+    assert action('end').status_code==200 and action('publish').status_code==200
+    event=reset().json();assert event['phase']=='waiting' and event['registrationOpen'] and not event['published']
+    rows=client.get('/api/admin/teams').json();assert len(rows)==1 and rows[0]['stage']==0 and rows[0]['stageScores']==[None]*5
+    assert student.get('/api/state').json()['signedIn']
+    assert delete(1).status_code==200
+    assert not student.get('/api/state').json()['signedIn']
+    other=TestClient(game_app.app);setup_team(other,'New Crew')
+    assert not student.get('/api/state').json()['signedIn']  # SQLite may reuse ID
+    assert student.post('/api/submit',json={'stage':0,'answers':{}},headers={'x-csrf-token':st}).status_code==401
+    assert reset(True).status_code==200
+    assert client.get('/api/admin/teams').json()==[]
+    with game_app.dbcon() as c:
+        for table in ('teams','allocations','submissions'):
+            assert c.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]==0
+        assert c.execute('SELECT COUNT(*) FROM audit WHERE action IN (\'event_reset\',\'team_delete\')').fetchone()[0]==3
+    student.close();other.close()

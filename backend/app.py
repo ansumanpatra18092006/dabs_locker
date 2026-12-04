@@ -151,7 +151,7 @@ def need_team(req:Request):
     tid=req.session.get('team')
     if not tid:raise HTTPException(401,'Sign in as a crew first.')
     with dbcon() as c:t=c.execute('SELECT * FROM teams WHERE id=?',(tid,)).fetchone()
-    if not t:raise HTTPException(401,'This crew no longer exists.')
+    if not t or req.session.get('team_created') != t['created']:raise HTTPException(401,'This crew session is no longer valid. Sign in again.')
     return t
 
 def need_admin(req:Request):
@@ -170,6 +170,14 @@ class AdminAuth(BaseModel):
 class EventAction(BaseModel):
     action:str
     minutes:int|None=Field(default=None,ge=1,le=180)
+
+class ResetEvent(BaseModel):
+    delete_teams:bool=False
+    confirmation:str
+
+class DeleteTeam(BaseModel):
+    team_id:int
+    confirmation:str
 
 class AdminEdit(BaseModel):
     team_id:int
@@ -201,7 +209,7 @@ def state(req):
         event=event_view(event_row(c))
         if not tid:return {'signedIn':False,'admin':bool(req.session.get('admin')),'scenes':SCENES,'duration':event['duration'],'event':event}
         t=c.execute('SELECT * FROM teams WHERE id=?',(tid,)).fetchone()
-        if not t:return {'signedIn':False,'admin':bool(req.session.get('admin')),'scenes':SCENES,'duration':event['duration'],'event':event}
+        if not t or req.session.get('team_created') != t['created']:return {'signedIn':False,'admin':bool(req.session.get('admin')),'scenes':SCENES,'duration':event['duration'],'event':event}
         done=c.execute('SELECT stage,points FROM submissions WHERE team_id=? ORDER BY stage',(tid,)).fetchall()
         current=c.execute('SELECT payload FROM allocations WHERE team_id=? AND stage=?',(tid,t['stage'])).fetchone()
     keys=[{'stage':v['stage'],'digit':t['combo'][v['stage']],**({'points':v['points']} if SHOW_TEAM_SCORES else {})} for v in done]
@@ -244,14 +252,14 @@ def register(body:Creds,req:Request):
         except sqlite3.IntegrityError:raise HTTPException(409,'Crew name already taken. Try signing in.')
         except ValueError:raise HTTPException(503,'Could not allocate unique cases. Contact the organizers.')
     req.session.clear()
-    req.session.update({'team':tid,'csrf':secrets.token_urlsafe(24)})
+    req.session.update({'team':tid,'team_created':now,'csrf':secrets.token_urlsafe(24)})
     return {'state':state(req),'csrf':req.session['csrf']}
 
 @app.post('/api/login',dependencies=[Depends(csrf)])
 def login(body:Creds,req:Request):
     with dbcon() as c:t=c.execute('SELECT * FROM teams WHERE lower(name)=lower(?)',(body.name.strip(),)).fetchone()
     if not t or not check_password(body.password,t['password_hash']):raise HTTPException(401,'Invalid crew name or password.')
-    req.session.clear();req.session.update({'team':t['id'],'csrf':secrets.token_urlsafe(24)})
+    req.session.clear();req.session.update({'team':t['id'],'team_created':t['created'],'csrf':secrets.token_urlsafe(24)})
     return {'state':state(req),'csrf':req.session['csrf']}
 
 @app.post('/api/logout',dependencies=[Depends(csrf)])
@@ -267,6 +275,7 @@ def submit(body:Submit,req:Request,t=Depends(need_team)):
         event_row(c,' FOR SHARE')
         current=lock_team(c,t['id'])
         now=time.time()
+        if not current or current['created'] != req.session.get('team_created'):raise HTTPException(401,'Crew session no longer valid.')
         if current['disqualified'] or current['stage']>=5:raise HTTPException(403,'No active stage.')
         require_running(c,current)
         if body.stage!=current['stage']:raise HTTPException(409,'This stage was already completed. Refresh the page.')
@@ -284,6 +293,7 @@ def unlock(body:Unlock,req:Request,t=Depends(need_team)):
         c.execute('BEGIN IMMEDIATE')
         event_row(c,' FOR SHARE')
         t=lock_team(c,t['id'])
+        if not t or t['created'] != req.session.get('team_created'):raise HTTPException(401,'Crew session no longer valid.')
         if t['disqualified'] or t['stage']!=5:raise HTTPException(403,'Complete all five trials first.')
         if not t['unlocked']:
             require_running(c,t)
@@ -356,6 +366,39 @@ def update_event(body:EventAction):
         else:raise HTTPException(409,'This action is not available in the current event phase.')
         c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'event_'+action,json.dumps(body.model_dump())))
         return event_view(event_row(c))
+
+@app.post('/api/admin/reset',dependencies=[Depends(csrf),Depends(need_admin)])
+def reset_event(body:ResetEvent):
+    if not EVENT_CONTROLLED:raise HTTPException(409,'Controlled event mode is required.')
+    if body.confirmation != 'RESET':raise HTTPException(400,'Type RESET to confirm.')
+    with dbcon() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row=event_row(c,' FOR UPDATE')
+        if event_view(row)['phase']=='running':raise HTTPException(409,'End the competition before resetting.')
+        c.execute('DELETE FROM submissions')
+        if body.delete_teams:
+            c.execute('DELETE FROM allocations')
+            c.execute('DELETE FROM teams')
+        else:
+            c.execute('UPDATE teams SET stage=0,score=0,penalty=0,finished=NULL,unlocked=0,disqualified=0,unlock_failures=0,started=?',(time.time(),))
+        c.execute('UPDATE event_settings SET registration_open=1,start_at=NULL,end_at=NULL,published=0 WHERE id=1')
+        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'event_reset',json.dumps({'delete_teams':body.delete_teams})))
+        return event_view(event_row(c))
+
+@app.post('/api/admin/delete-team',dependencies=[Depends(csrf),Depends(need_admin)])
+def delete_team(body:DeleteTeam):
+    if body.confirmation != 'DELETE':raise HTTPException(400,'Type DELETE to confirm.')
+    with dbcon() as c:
+        c.execute('BEGIN IMMEDIATE')
+        event=event_view(event_row(c,' FOR UPDATE'))
+        if event['phase'] not in ('waiting','ended'):raise HTTPException(409,'End the competition before deleting crews.')
+        team=lock_team(c,body.team_id)
+        if not team:raise HTTPException(404,'Crew not found.')
+        c.execute('DELETE FROM submissions WHERE team_id=?',(body.team_id,))
+        c.execute('DELETE FROM allocations WHERE team_id=?',(body.team_id,))
+        c.execute('DELETE FROM teams WHERE id=?',(body.team_id,))
+        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'team_delete',json.dumps({'team_id':body.team_id,'name':team['name']})))
+    return {'ok':True}
 
 @app.post('/api/admin/update',dependencies=[Depends(csrf),Depends(need_admin)])
 def admin_update(body:AdminEdit):
