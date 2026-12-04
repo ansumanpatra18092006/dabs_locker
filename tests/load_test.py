@@ -17,7 +17,7 @@ async def rehearsal(n):
         return [r.json() for r in results]
     try:
         hello=await batch('Session creation',[c.get('/api/hello') for c in students])
-        regs=await batch('Registration',[c.post('/api/register',json={'name':f'Crew {i:03d}','password':'Captain-test-123'},headers={'x-csrf-token':hello[i]['csrf']}) for i,c in enumerate(students)])
+        regs=await batch('Registration',[c.post('/api/register',json={'name':f'Crew {i:03d}','password':'Captain-test-123','language':('c','java','python','pseudo')[i%4]},headers={'x-csrf-token':hello[i]['csrf']}) for i,c in enumerate(students)])
         tokens=[r['csrf'] for r in regs]
         csrf=(await admin.get('/api/hello')).json()['csrf']
         r=await admin.post('/api/admin/login',json={'password':game.ADMIN_PASSWORD},headers={'x-csrf-token':csrf});assert r.status_code==200
@@ -28,14 +28,15 @@ async def rehearsal(n):
             combos={r['name']:r['combo'] for r in con.execute('SELECT name,combo FROM teams')}
         for stage in range(5):
             await batch(f'Stage {stage+1}',[c.post('/api/submit',json={'stage':stage,'answers':{q['id']:q['answer'] for q in cases[(f'Crew {i:03d}',stage)]['questions']}},headers={'x-csrf-token':tokens[i]}) for i,c in enumerate(students)])
-        await batch('Vault unlock',[c.post('/api/unlock',json={'code':combos[f'Crew {i:03d}']},headers={'x-csrf-token':tokens[i]}) for i,c in enumerate(students)])
+        await batch('Vault unlock',[c.post('/api/unlock',json={'code':''.join(str((int(combos[f'Crew {i:03d}'][j])+j+1)%10) for j in (2,0,4,1,3))},headers={'x-csrf-token':tokens[i]}) for i,c in enumerate(students)])
         game.init_db() # reopen storage/schema without clearing records
         r=await admin.get('/api/admin/teams');assert r.status_code==200
-        rows=r.json();assert len(rows)==n and all(t['netScore']==100 and t['unlocked'] and t['stageScores']==[20]*5 for t in rows)
+        rows=r.json();assert len(rows)==n and all(t['netScore']==275 and t['unlocked'] and t['stageScores']==[50]*5 for t in rows)
         with game.dbcon() as con:
             assert con.execute('SELECT COUNT(*) FROM submissions').fetchone()[0]==5*n
             assert con.execute('SELECT COUNT(DISTINCT fingerprint) FROM allocations').fetchone()[0]==5*n
-        print(f'PASS: {n} teams, {5*n} unique cases and stored submissions, all scores 100.',flush=True)
+            assert con.execute('SELECT COUNT(DISTINCT fingerprint) FROM question_allocations').fetchone()[0]==50*n
+        print(f'PASS: {n} teams, {5*n} unique cases and stored submissions, {50*n} unique question fingerprints, all scores 275.',flush=True)
     finally:
         await asyncio.gather(*(c.aclose() for c in students),admin.aclose())
 

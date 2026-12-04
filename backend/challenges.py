@@ -6,14 +6,16 @@ import hashlib
 import itertools
 import json
 import random
+import advanced_cases
+import tournament
 from statistics import median
 
 SCENES = [
     dict(title="Navigator's Cipher", person="Navigator Cipher", icon="🧭", place="The Navigator's Cabin", quote="Coordinates lie, but good code never does. Trace the voyage, sailor!", theme="cabin"),
     dict(title="The Stolen Ledger", person="Lady Median", icon="📜", place="The Treasure Chamber", quote="Someone has altered my ledgers. Follow the data, not the rumors.", theme="ledger"),
-    dict(title="Repair the Black Pearl", person="Engineer Patch", icon="⚙️", place="The Engine Room", quote="Four flaws in this controller. Find them before the gears jam!", theme="engine"),
+    dict(title="Repair the Black Pearl", person="Engineer Patch", icon="⚙️", place="The Engine Room", quote="Repair the faulty controllers before the gears jam!", theme="engine"),
     dict(title="Goldbeard's Trade War", person="Merchant Goldbeard", icon="⚖️", place="The Pirate Marketplace", quote="Revenue is vanity. Profit keeps a crew sailing. Choose wisely.", theme="market"),
-    dict(title="The Ghost's Last Trial", person="Captain Null", icon="👻", place="The Cursed Logic Cave", quote="Four relics, four doors, and one arrangement that breaks the curse.", theme="cave"),
+    dict(title="The Ghost's Last Trial", person="Captain Null", icon="👻", place="The Cursed Logic Cave", quote="Five relics, five doors, and one arrangement that breaks the curse.", theme="cave"),
 ]
 
 
@@ -148,23 +150,27 @@ def logic_case(r):
 
 GENERATORS = [python_case, stats_case, debug_case, business_case, logic_case]
 
-def generate(stage, seed):
-    r=random.Random(seed)
-    case=GENERATORS[stage](r)
-    case['stage']=stage
-    case['title']=SCENES[stage]['title']
-    case['sceneInfo']=SCENES[stage]
-    assert len(case['questions'])==4 and sum(q['marks'] for q in case['questions'])==20
-    assert all(x['answer'] for x in case['questions'])
+def generate(stage, seed, language="python"):
+    case=tournament.generate(stage,random.Random(seed),language)
+    case.update(version=3,stage=stage,title=SCENES[stage]['title'],sceneInfo=SCENES[stage])
+    assert len(case['questions'])==10 and sum(q['marks'] for q in case['questions'])==50
     return case
 
 
 def public_case(case):
-    return {**{k:v for k,v in case.items() if k!='questions'},'questions':[{k:v for k,v in q.items() if k!='answer'} for q in case['questions']]}
+    return {**{k:v for k,v in case.items() if k!='questions'},'questions':[{k:v for k,v in q.items() if k not in ('answer','identity')} for q in case['questions']]}
 
 
 def fingerprint(case):
     return hashlib.sha256(json.dumps(public_case(case),sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+
+
+def question_fingerprints(case):
+    if case.get('version')==3:
+        return [hashlib.sha256(json.dumps(x['identity'],sort_keys=True).encode()).hexdigest() for x in case['questions']]
+    # Identity includes substantive shared evidence, not IDs, answer order or theme.
+    evidence=case.get("code") or "\n".join(sorted(case["context"].splitlines()))
+    return [hashlib.sha256(json.dumps([case["stage"],evidence,x["prompt"],sorted(x.get("options",[]))],ensure_ascii=False).encode()).hexdigest() for x in case["questions"]]
 
 
 def mark(case, answers):
@@ -173,7 +179,7 @@ def mark(case, answers):
         got=str(answers.get(q['id'], '')).strip()
         expected=q['answer']
         if q['kind']=='number':
-            try: correct=abs(float(got.replace(',',''))-float(expected)) <= 0.051
+            try: correct=abs(float(got.replace(',',''))-float(expected)) <= (0.0051 if case.get("version",1)>=2 else 0.051)
             except (ValueError,OverflowError):correct=False
         else: correct=got==expected
         score+=q['marks'] if correct else 0
