@@ -48,7 +48,12 @@ def test_unique_cases_answers_and_full_voyage(client):
     result=client.post('/api/unlock',json={'code':keys},headers={'x-csrf-token':token})
     assert result.status_code==200,result.text
     assert result.json()['unlocked'] is True
+    assert client.get('/api/leaderboard').status_code==403
+    auth=client.post('/api/admin/login',json={'password':'testing-admin-password'},headers={'x-csrf-token':token})
+    assert auth.status_code==200
     assert client.get('/api/leaderboard').json()[0]['score']==100
+    team=client.get('/api/admin/teams').json()[0]
+    assert team['stageScores']==[20]*5 and team['netScore']==100
 
 
 def test_unique_allocation_for_multiple_teams(client):
@@ -116,3 +121,63 @@ def test_login_resumes_persisted_allocation(client):
     response=client.post('/api/login',json={'name':'Persistent Pirates','password':'Captain-12345'},headers={'x-csrf-token':token})
     assert response.status_code==200
     assert response.json()['state']['challenge']['context']==original
+
+
+def test_private_scores_and_duplicate_names(client):
+    assert client.get('/api/leaderboard').status_code==403
+    assert client.get('/api/admin/teams').status_code==403
+    assert client.get('/api/admin/export').status_code==403
+    registration=setup_team(client,'Private Crew')
+    assert client.get('/api/leaderboard').status_code==403
+    assert client.get('/api/admin/teams').status_code==403
+    assert client.post('/api/register',json={'name':'private crew','password':'Captain-12345'},headers={'x-csrf-token':registration['csrf']}).status_code==409
+
+
+def test_final_unlock_deadline(client):
+    registration=setup_team(client,'Late Crew')
+    with game_app.dbcon() as c:
+        c.execute('UPDATE teams SET stage=5,started=0 WHERE id=1')
+        combo=c.execute('SELECT combo FROM teams WHERE id=1').fetchone()['combo']
+    assert client.post('/api/unlock',json={'code':combo},headers={'x-csrf-token':registration['csrf']}).status_code==403
+
+
+def test_hidden_own_marks(client,monkeypatch):
+    monkeypatch.setattr(game_app,'SHOW_TEAM_SCORES',False)
+    registration=setup_team(client,'Secret Scores')
+    assert 'score' not in registration['state'] and 'netScore' not in registration['state']
+    result=client.post('/api/submit',json={'stage':0,'answers':{}},headers={'x-csrf-token':registration['csrf']})
+    assert result.status_code==200
+    assert 'earned' not in result.json()
+    assert 'points' not in result.json()['state']['keys'][0]
+    admin=client.post('/api/admin/login',json={'password':'testing-admin-password'},headers={'x-csrf-token':registration['csrf']})
+    assert admin.status_code==200
+    assert client.get('/api/admin/teams').json()[0]['stageScores']==[0,None,None,None,None]
+
+
+def test_shared_event_and_publish(client,monkeypatch):
+    monkeypatch.setattr(game_app,'EVENT_CONTROLLED',True)
+    student=TestClient(game_app.app)
+    reg=setup_team(student,'Waiting Crew')
+    token=reg['csrf']
+    assert reg['state']['event']['phase']=='waiting'
+    assert reg['state']['challenge'] is None
+    assert student.post('/api/submit',json={'stage':0,'answers':{}},headers={'x-csrf-token':token}).status_code==403
+    csrf=client.get('/api/hello').json()['csrf']
+    csrf=client.post('/api/admin/login',json={'password':'testing-admin-password'},headers={'x-csrf-token':csrf}).json()['csrf']
+    def action(name,**kw):return client.post('/api/admin/event',json={'action':name,**kw},headers={'x-csrf-token':csrf})
+    assert action('duration',minutes=30).json()['duration']==1800
+    assert action('publish').status_code==409
+    assert action('start').json()['phase']=='running'
+    state=student.get('/api/state').json()
+    assert state['challenge'] is not None and state['duration']==1800
+    assert state['started']==state['event']['startAt']
+    assert student.post('/api/register',json={'name':'Late Crew','password':'Captain-12345'},headers={'x-csrf-token':token}).status_code==403
+    assert student.post('/api/submit',json={'stage':0,'answers':{}},headers={'x-csrf-token':token}).status_code==200
+    assert action('end').json()['phase']=='ended'
+    assert student.post('/api/submit',json={'stage':1,'answers':{}},headers={'x-csrf-token':token}).status_code==403
+    assert student.get('/api/leaderboard').status_code==403
+    assert action('publish').json()['published'] is True
+    assert student.get('/api/leaderboard').status_code==200
+    assert action('unpublish').json()['published'] is False
+    assert student.get('/api/leaderboard').status_code==403
+    student.close()

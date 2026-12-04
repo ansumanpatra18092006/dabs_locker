@@ -1,63 +1,112 @@
-# Escape from DABS Data Locker — The Cursed Data Treasure
+# DABS Pirate Adventure — Organizer + Supabase edition
 
-A fully-online, pirate-themed, five-stage case-study game for second-year students.
+The original five-stage game, pirate artwork, unique case engine, crew authentication and final vault remain. This edition adds a private live organizer dashboard, persistent Supabase PostgreSQL support, a synchronized event clock, registration controls and controlled publication of rankings.
 
-## Implemented
+## Start locally (Windows PowerShell)
 
-- React + TypeScript/Vite participant experience with original generated art, layered animated scenes, cinematic dialogue, interactive treasure map, case-study evidence panels, four-part problems per scene, key-award overlay, final chest and scoreboard.
-- Python FastAPI server with persistent SQLite storage, PBKDF2 crew passwords, signed cookie sessions, CSRF tokens, server-enforced 40-minute timer, one-shot submissions, five team-specific secrets, admin login/audit/penalties/disqualification/CSV export, and near-live polling leaderboard.
-- Five parameterized scenario families: Python cargo tracing, statistics outlier audit, debugging cargo controllers, business profit analysis, and four-door logic deduction. Team allocations have unique fingerprints with SQLite UNIQUE constraint, created transactionally at signup. All grading and full cases are kept on the server.
-- Responsive layout, reduced-motion accessibility, optional UI sounds.
+From the root of the extracted project:
 
-## Running locally
-
-**Terminal 1 — backend** (Python 3.10+)
-
-```bash
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r backend/requirements.txt
+$env:SECRET_KEY = (python -c "import secrets; print(secrets.token_hex(32))")
+$env:ADMIN_PASSWORD = 'replace-with-a-long-private-password'
+$env:COOKIE_SECURE = '0'
+$env:EVENT_CONTROLLED = '1'
+$env:SHOW_TEAM_SCORES = '0'
+$env:EVENT_MINUTES = '40'
+Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+Remove-Item Env:PRODUCTION -ErrorAction SilentlyContinue
 cd backend
-python -m pip install -r requirements.txt
-export SECRET_KEY="replace-with-a-long-random-secret" # PowerShell: $env:SECRET_KEY="..."
-export ADMIN_PASSWORD="choose-a-strong-organizer-password"
 python -m uvicorn app:app --reload --port 8000
 ```
 
-**Terminal 2 — frontend** (Node 20+)
+In another terminal, from the project root:
 
-```bash
+```powershell
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Visit http://localhost:5173 . Sign up with a crew name and password (minimum 8 characters). The React dev server proxies `/api` to FastAPI. For a one-server demo, run `npm run build`, then start FastAPI and visit port 8000, because the backend serves the built frontend if `frontend/dist` exists.
+Visit http://localhost:5173. Open Organizer, enter the configured password. Register crews from a separate browser/private window. The backend uses a fresh local SQLite file if no DATABASE_URL is supplied. `.env.example` is documentation; this app does not automatically load `.env` files. To run with an individual timer for local experimentation, set EVENT_CONTROLLED=0 before starting the backend.
 
-## Automated checks
+## Deploy to Supabase + Render + Vercel
 
-```bash
+### 1. Supabase PostgreSQL
+
+1. Create a dedicated project at https://supabase.com/dashboard. Prefer a region near the backend, if available. Use a strong database password.
+2. Open **Connect → Session pooler**. Copy the PostgreSQL URI (port 5432). This is the database connection string, not the public Supabase URL, anon key, or service-role API key.
+3. Replace the password placeholder with the URL-encoded database password. Example (not a real credential):
+
+   `postgresql://postgres.PROJECT_REF:PASSWORD@POOLER_HOST:5432/postgres?sslmode=require`
+
+4. Save it only in Render's secret environment variables. Do not paste it into a frontend file or GitHub.
+5. No manual CREATE TABLE SQL is required. On startup the backend creates teams, allocations, submissions, audit and event_settings. It enables RLS and revokes public/anon/authenticated access to these tables. It uses the database owner's connection via the backend, not the Supabase public REST API. Use a new dedicated project to avoid conflicting table names or policies.
+
+This is a fresh event database. The bundled local rehearsal database was deliberately not copied. Existing production/team records are not automatically migrated. If you need to preserve an earlier database, back it up and migrate separately before switching. Do not switch database or event modes mid-event.
+
+### 2. Render
+
+Push the entire project root into your existing private GitHub repository. Do not commit `.env`, SQLite database files, `.venv`, node_modules or dist. Keep question-generation and grading code private.
+
+Create a Python Web Service at https://dashboard.render.com or update your existing service:
+
+| Setting | Value |
+|---|---|
+| Root directory | `backend` |
+| Build command | `pip install -r requirements.txt` |
+| Start command | `uvicorn app:app --host 0.0.0.0 --port $PORT` |
+| Health check | `/health` |
+
+Configure environment variables:
+
+| Key | Value |
+|---|---|
+| DATABASE_URL | Supabase Session pooler URI from step 1 |
+| SECRET_KEY | One permanent random secret, e.g. `python -c "import secrets; print(secrets.token_hex(32))"` |
+| ADMIN_PASSWORD | Strong, private organizer password |
+| COOKIE_SECURE | `1` |
+| PRODUCTION | `1` |
+| EVENT_CONTROLLED | `1` |
+| EVENT_MINUTES | `40` (initial duration for a fresh DB) |
+| SHOW_TEAM_SCORES | `0` (students cannot see even their own marks) |
+
+Do not set DATABASE_PATH in cloud hosting. Production refuses to start without DATABASE_URL, SECRET_KEY and ADMIN_PASSWORD, so it cannot silently fall back to SQLite. The backend uses up to 8 pooled connections per process; keep one Uvicorn worker for this event until tested. Do not change SECRET_KEY during competition. The duration is persisted and can be changed from Organizer before the event starts.
+
+Once deployed, visit `https://YOUR-SERVICE.onrender.com/health`. It should respond with status ok and database postgresql. Inspect Supabase Table Editor for the new tables. If startup fails, inspect Render logs for connection/authentication errors. Free Render service can sleep; Supabase data is independent of its filesystem. Wake the backend and verify health before the event. Use a paid always-on instance if the live rehearsal shows cold-start or performance problems.
+
+### 3. Vercel
+
+In `frontend`, copy `vercel.json.example` to `vercel.json`, replacing both `https://YOUR-RENDER-SERVICE.onrender.com` placeholders with the actual Render hostname. Commit and push that file.
+
+Import the same GitHub repository at https://vercel.com/new. Choose root directory `frontend`, framework Vite, install command `npm ci`, build command `npm run build`, output directory `dist`. The Vercel rewrites keep API requests same-origin, which is important for session cookies and CSV export. Do not set the Supabase database URL in Vercel. Confirm plan eligibility and quotas for your event.
+
+## Organizer workflow
+
+1. Open the deployed site, choose Organizer, and sign in. In a separate browser/private window, register a crew.
+2. Set the event duration before starting. Keep registration open until all crews have joined. The waiting lobby reveals no questions.
+3. Choose **START ALL CREWS** once. This closes registration and starts one synchronized timer for all teams. Student pages poll every ten seconds; they may refresh to see the new state immediately.
+4. The Organizer dashboard refreshes roughly every five seconds. It displays rank, raw/net marks, penalties, stage marks, remaining time, completion time, vault status, search, sorting, and filtering. Scores are server-side and survive Render restarts with Supabase.
+5. Apply penalties/disqualifications if needed. Export CSV during or after the event. Rankings use nonnegative net marks, then completion time of the fifth stage, then creation order and ID; disqualified teams are excluded from rankings.
+6. The deadline automatically stops submissions and vault unlocks. Alternatively choose **END COMPETITION**. Then choose **PUBLISH FINAL RESULTS** only when ready to reveal scores. Use Hall of Fame fullscreen for projection. Before publication, only the organizer can access rankings. The team-specific score setting is configured through SHOW_TEAM_SCORES; changing it requires restarting the backend.
+7. Export a final CSV and keep it safely. For another event use a fresh dedicated database; no destructive reset button is included.
+
+## Tests and readiness
+
+```powershell
+python -m pip install -r backend/requirements-dev.txt
+# From the root, unset DATABASE_URL and PRODUCTION for isolated local tests.
 python -m pytest tests -q
-cd frontend && npm run build
+python tests/load_test.py 100
+cd frontend
+npm ci
+npm run build
 ```
 
-## Online deployment guidance
+`load_test.py` is a local in-process ASGI rehearsal using a temporary SQLite database, not a real network or cloud benchmark. It intentionally refuses a configured DATABASE_URL. Do not run the tests against live event data. Full cloud verification requires your Supabase credentials and deployment. Check that two or more devices can register, that the common start is synchronized, that rankings are blocked for students before publication, and that scores persist after restarting Render. Rehearse with at least 100 concurrent teams on an isolated deployment before the real event.
 
-- Frontend: Vercel, root directory `frontend`, Vite framework, build `npm run build`, output `dist`. Set up an HTTPS-reachable backend API or a Vercel rewrite forwarding `/api/*` to it. A backend URL must be connected before participant authentication and scoring will work.
-- Backend: Render/Railway/VPS hosting persistent Python ASGI app (`uvicorn app:app --host 0.0.0.0 --port $PORT` run within backend directory), `SECRET_KEY` and `ADMIN_PASSWORD` set, `COOKIE_SECURE=1`, persistent volume for `DATABASE_PATH` when using SQLite. For public-scale events, use PostgreSQL and a shared rate-limit store; the bundled SQLite app is a one-instance prototype.
-- The integrated same-origin FastAPI build is the easiest functional first deployment. **Do not publish a contest without HTTPS, secrets, a managed persistent database, load testing, and security review.**
-- Avoid Vercel Hobby for commercial or ineligible organizational production usage; confirm plan eligibility and traffic quota before public event.
+Remaining limitations: no distributed login rate limiter/CAPTCHA, no password recovery or destructive reset, no shared teammate editing, no multi-event history UI, no calibrated equal-difficulty guarantee. Browser rendering, full frontend production build and PostgreSQL runtime behavior were not verified in the editing environment due to unavailable dependencies and no cloud database credentials. The actual hosting capacity depends on plan, network, database latency and usage. Free service availability is not guaranteed.
 
-## Visual assets and free media
-
-Original AI-generated game concept artwork is included in `frontend/public/assets/` with cropped optimized atmosphere layers. Background atmosphere, ship-like movement, fog, twinkle and key effects are code-driven and require no paid video-generation credits. No paid Runway/Higgsfield/HeyGen jobs were submitted. There are no generated talking-avatar videos in this edition, and the captain's dialogue is text/typewriter, not synchronized speech. The art is a concept-game UI illustration rather than six independent character sprites; individual playable cutscenes and genuine video loops remain future polish.
-
-## Question engine & uniqueness
-
-`backend/challenges.py` has private scenario constructors and deterministic graders. A secure random seed varies data for each team; registration allocates five cases in one transaction; the database rejects duplicate **visible stage-case** fingerprints. This guarantees different case instances at the stage level, not that different teams will never encounter the same underlying question *type* or algebraic structure. Difficulty is reasonably aligned by four objective sub-questions at 5 marks each, but was not psychometrically calibrated. The current project contains five rich generative templates, **not** the 75 independent templates proposed in the aspirational master prompt.
-
-## Known limitations
-
-- Frontend dependencies need to be fetched via `npm install` on a network-connected device. The build has not been verified in network-restricted environments.
-- Only single-process/local rate safeguards. Unlock checks allow five wrong attempts per crew, but an additional robust IP-based rate limiter and CAPTCHA are required before a public event.
-- SQLite is unsuitable for horizontally scaled traffic without adapting data access to PostgreSQL.
-- No billing-based AI-video features, no fully live WebSocket leaderboard, no real-time shared teammate editing. The team captain uses one crew account.
-- Admin editing supports penalty/disqualification and export; editing scenario templates, time windows, and audit viewing through UI are not included.
-- No production deployment is implied by this zip; set up database and backend before deploying the Vercel frontend.
+Official setup references: https://supabase.com/docs/guides/database/connecting-to-postgres and https://render.com/docs/free.

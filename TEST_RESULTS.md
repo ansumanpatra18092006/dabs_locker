@@ -1,20 +1,17 @@
-# Local validation report
+# Updated edition — verification results
 
-Date: 19 October 2026
-
-## Passed
-
-- 6 pytest tests of FastAPI server registration, API CSRF checks, sequential grading, full five-stage completion, per-team lock, persisted login, organizer login, penalty update, CSV download, stage timeout, and five-failed-unlock lockout.
-- 28 simulated teams allocated 140 **distinct public-case fingerprints** in the SQLite database.
-- Deterministic generator/validator tests over 250 seeded cases per stage (1,250 cases), plus an additional manual 600 seeds per stage (3,000 cases), checked correct answers grade 20/20 and missing answers grade 0/20.
-- React TypeScript entrypoint syntax transpilation succeeded using locally available TypeScript compiler; 0 parse errors.
-- Two 6-second motion-background WebM clips rendered successfully and integrated into React game scene.
-
-## Not verified here
-
-- Full React typecheck and Vite production bundle: `npm install` could not contact npm registry in this execution environment.
-- Actual browser screenshot and responsiveness interaction tests, or participant mobile performance.
-- Production Vercel deployment, production backend, managed PostgreSQL and multi-instance load testing.
-- Real voice lip sync, advanced cutscene video, 75 distinct question templates, professional character sprite rigging.
-
-Do not claim production readiness without these checks.
+- Local API unit/integration tests: 10 passed (SQLite), covering original gameplay, allocation uniqueness, authentication, timer, duplicate submissions, private admin scores, hidden team marks, synchronized event start, closed registration, event end and publication.
+- 100 simultaneous synthetic team accounts: local in-process ASGI rehearsal with SQLite and temporary database.
+Session creation: 100 successful, 0.10s
+Registration: 100 successful, 2.87s
+Stage 1: 100 successful, 1.13s
+Stage 2: 100 successful, 0.81s
+Stage 3: 100 successful, 1.10s
+Stage 4: 100 successful, 1.09s
+Stage 5: 100 successful, 0.59s
+Vault unlock: 100 successful, 0.87s
+PASS: 100 teams, 500 unique cases and stored submissions, all scores 100.
+- TypeScript TSX syntax transpilation: zero syntax errors. This is not a full dependency-aware type check or Vite build.
+- PostgreSQL driver installation failed in the restricted environment, so actual PostgreSQL/Supabase integration was not executed.
+- `npm ci --offline` failed because required packages were not cached; frontend build and browser test remain outstanding.
+- No live Render/Vercel deployment was performed. No guarantee of 100 concurrent cloud users is implied by the local test.

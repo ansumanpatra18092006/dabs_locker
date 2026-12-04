@@ -55,6 +55,12 @@ EXCLUDED_FILES = {
 
 # File extensions to exclude
 EXCLUDED_EXTENSIONS = {
+    ".db",
+    ".db-shm",
+    ".db-wal",
+    ".db-journal",
+    ".sqlite",
+    ".sqlite3",
     ".pyc",
     ".pyo",
     ".pyd",
@@ -96,6 +102,8 @@ def should_exclude(path: Path) -> bool:
         return True
 
     # Exclude specific filenames
+    if (path.name.startswith(".env.") and path.name not in (".env.example", ".env.template")) or any(x in path.name for x in (".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm")):
+        return True
     if path.name in EXCLUDED_FILES:
         return True
 
