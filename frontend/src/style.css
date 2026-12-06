@@ -16,3 +16,40 @@
 .event-controls{border:1px solid #b5915266;border-radius:8px;padding:12px;margin:12px 0}.event-controls h3{margin:0 0 8px;color:#f5d38b}.event-controls input{width:100px}.event-controls .admin-tools{justify-content:flex-start}
 
 .danger-button{color:#ffb6ad!important;border-color:#d7776b!important}.danger-button:hover:not(:disabled){background:#7d29294d}.danger-button:disabled{opacity:.4;cursor:not-allowed}.reset-tools{justify-content:flex-start}.reset-tools small{flex-basis:100%;color:#d7b8a0}.admin-row{grid-template-columns:minmax(0,1fr) 100px 125px 120px}@media(max-width:800px){.admin-row{grid-template-columns:minmax(0,1fr) 90px}.admin-row .disq{grid-column:auto}.admin-row .danger-button{justify-self:end}}
+
+
+/* Tournament registration: match native language selector to the input fields. */
+.signup select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  margin-top: 9px;
+  padding: 13px 42px 13px 14px;
+  font: inherit;
+  font-weight: 500;
+  letter-spacing: normal;
+  line-height: 1.4;
+  color: #fff2d0;
+  color-scheme: dark;
+  background: #07121c url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23dfc79f' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 14px center;
+  border: 1px solid #927344b0;
+  border-radius: 4px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  transition: border-color .18s ease, box-shadow .18s ease;
+}
+.signup select:hover { border-color: #c6a265; }
+.signup select:focus, .signup input:focus {
+  border-color: #e0b15e;
+  outline: 2px solid #e0b15e80;
+  outline-offset: 2px;
+}
+.signup select option { background: #0c1c29; color: #fff2d0; }
+@media (max-width: 480px) {
+  .signup select, .signup input { font-size: 16px; }
+}
+@media (forced-colors: active) {
+  .signup select { appearance: auto; -webkit-appearance: auto; background-image: none; }
+}
