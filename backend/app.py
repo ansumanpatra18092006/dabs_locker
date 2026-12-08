@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from challenges import generate, public_case, fingerprint, question_fingerprints, mark, SCENES
+from hunt_questions import question
 
 ROOT=Path(__file__).resolve().parent
 DB=Path(os.environ.get('DATABASE_PATH',str(ROOT/'dabs_game.db')))
@@ -34,7 +34,7 @@ ADMIN_PASSWORD=os.environ.get('ADMIN_PASSWORD','')
 SECURE=os.environ.get('COOKIE_SECURE','0')=='1'
 EVENT_CONTROLLED=os.environ.get('EVENT_CONTROLLED','1' if os.environ.get('PRODUCTION') else '0')=='1'
 SHOW_TEAM_SCORES=os.environ.get('SHOW_TEAM_SCORES','1' if not os.environ.get('PRODUCTION') else '0')=='1'
-app=FastAPI(title='DABS Data Locker', version='3.1', docs_url=None if os.environ.get('PRODUCTION') else '/docs')
+app=FastAPI(title='DABS Treasure Hunt', version='4.0', docs_url=None if os.environ.get('PRODUCTION') else '/docs')
 app.add_middleware(SessionMiddleware,secret_key=SECRET,https_only=SECURE,same_site='lax',max_age=60*60*12)
 
 _pool=None
@@ -70,496 +70,212 @@ def dbcon():
             with c: yield c
         finally: c.close()
 
-def lock_team(c, tid):
-    return c.execute('SELECT * FROM teams WHERE id=?'+(' FOR UPDATE' if DATABASE_URL else ''),(tid,)).fetchone()
+# Independent v4 tables preserve previous tournament records.
+SCHEMA='''
+CREATE TABLE IF NOT EXISTS hunt_event(id INTEGER PRIMARY KEY, opened INTEGER NOT NULL, started DOUBLE PRECISION, ended DOUBLE PRECISION);
+CREATE TABLE IF NOT EXISTS hunt_station(stage INTEGER PRIMARY KEY, label TEXT NOT NULL, clue TEXT NOT NULL, secret TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hunt_team(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL, language TEXT NOT NULL, code TEXT NOT NULL UNIQUE, token TEXT NOT NULL, started DOUBLE PRECISION, finished DOUBLE PRECISION, stage INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, wrong INTEGER NOT NULL DEFAULT 0, violations INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, last_violation DOUBLE PRECISION NOT NULL DEFAULT 0, pin TEXT, pin_until DOUBLE PRECISION, pin_attempts INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS hunt_question(team TEXT NOT NULL REFERENCES hunt_team(id) ON DELETE CASCADE, stage INTEGER NOT NULL, fingerprint TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, PRIMARY KEY(team,stage));
+CREATE TABLE IF NOT EXISTS hunt_log(id TEXT PRIMARY KEY, team TEXT, action TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, detail TEXT NOT NULL);
+'''
+with dbcon() as c:
+    for stmt in SCHEMA.split(';'):
+        if stmt.strip(): c.execute(stmt)
+    c.execute('INSERT INTO hunt_event VALUES(1,1,NULL,NULL) ON CONFLICT DO NOTHING')
+    for i in range(6): c.execute('INSERT INTO hunt_station VALUES(?,?,?,?) ON CONFLICT DO NOTHING',(i,f'Checkpoint {i+1}' if i<5 else 'Final destination','Location clue not configured',secrets.token_urlsafe(18)))
+    if DATABASE_URL:
+        for t in ['hunt_event','hunt_station','hunt_team','hunt_question','hunt_log']:
+            c.execute(f'ALTER TABLE {t} ENABLE ROW LEVEL SECURITY'); c.execute(f'REVOKE ALL ON TABLE {t} FROM PUBLIC, anon, authenticated')
 
-def init_db():
-    schema='''
-        CREATE TABLE IF NOT EXISTS teams(
-          id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash TEXT NOT NULL,
-          created REAL NOT NULL, started REAL NOT NULL, stage INTEGER NOT NULL DEFAULT 0,
-          score INTEGER NOT NULL DEFAULT 0, penalty INTEGER NOT NULL DEFAULT 0,
-          finished REAL, unlocked INTEGER NOT NULL DEFAULT 0, disqualified INTEGER NOT NULL DEFAULT 0,
-          combo TEXT NOT NULL, unlock_failures INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS allocations(
-          team_id INTEGER NOT NULL REFERENCES teams(id), stage INTEGER NOT NULL,
-          fingerprint TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
-          PRIMARY KEY(team_id,stage)
-        );
-        CREATE TABLE IF NOT EXISTS question_allocations(
-          fingerprint TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-          stage INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS submissions(
-          team_id INTEGER NOT NULL REFERENCES teams(id), stage INTEGER NOT NULL,
-          answers TEXT NOT NULL, points INTEGER NOT NULL, at REAL NOT NULL,
-          PRIMARY KEY(team_id,stage)
-        );
-        CREATE TABLE IF NOT EXISTS drafts(team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE, stage INTEGER NOT NULL, answers TEXT NOT NULL, PRIMARY KEY(team_id,stage));
-        CREATE TABLE IF NOT EXISTS proctor_state(team_id INTEGER PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE, session_token TEXT NOT NULL DEFAULT '', violations INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, auto_penalty INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS proctor_events(team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE, event_id TEXT NOT NULL, reason TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(team_id,event_id));
-        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at REAL NOT NULL, action TEXT NOT NULL, target TEXT);
-        CREATE TABLE IF NOT EXISTS event_settings(id INTEGER PRIMARY KEY, registration_open INTEGER NOT NULL DEFAULT 1,
-          duration INTEGER NOT NULL, start_at REAL, end_at REAL, published INTEGER NOT NULL DEFAULT 0);
-        '''
-    with dbcon() as c:
-        if DATABASE_URL:
-            schema=schema.replace('INTEGER PRIMARY KEY','BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY').replace('COLLATE NOCASE UNIQUE','').replace('team_id INTEGER','team_id BIGINT').replace('team_id BIGINT GENERATED BY DEFAULT AS IDENTITY','team_id BIGINT').replace(' REAL',' DOUBLE PRECISION')
-            for statement in schema.split(';'):
-                if statement.strip(): c.execute(statement)
-            c.execute('CREATE UNIQUE INDEX IF NOT EXISTS teams_name_ci ON teams (lower(name))')
-            for table in ('teams','allocations','submissions','audit','event_settings','question_allocations','drafts','proctor_state','proctor_events'):
-                c.execute(f'ALTER TABLE {table} ENABLE ROW LEVEL SECURITY')
-                c.execute(f'REVOKE ALL ON TABLE {table} FROM PUBLIC, anon, authenticated')
-        else:
-            c.executescript('PRAGMA journal_mode=WAL;'+schema)
-        c.execute('CREATE INDEX IF NOT EXISTS question_allocations_team_stage ON question_allocations(team_id,stage)')
-        c.execute('INSERT INTO event_settings(id,duration) VALUES(1,?) ON CONFLICT DO NOTHING',(DURATION,))
-init_db()
+def fail(msg,status=400): raise HTTPException(status,msg)
+def log(c,team,action,detail=''):
+    c.execute('INSERT INTO hunt_log VALUES(?,?,?,?,?)',(secrets.token_hex(16),team,action,time.time(),detail))
+def event(c,lock=False):
+    if lock: c.execute('BEGIN IMMEDIATE')
+    return c.execute('SELECT * FROM hunt_event WHERE id=1'+(' FOR UPDATE' if lock and DATABASE_URL else '' )).fetchone()
+def running(e): return e['started'] is not None and e['ended'] is None and time.time()<e['started']+10800
 
-def event_row(c, lock=''):
-    return c.execute('SELECT * FROM event_settings WHERE id=1'+(lock if DATABASE_URL else '')).fetchone()
-
-def event_view(row):
-    now=time.time()
-    deadline=(row['start_at']+row['duration']) if row['start_at'] is not None else None
-    ended=row['end_at'] is not None or (deadline is not None and now>=deadline)
-    return {'controlled':EVENT_CONTROLLED,'registrationOpen':bool(row['registration_open']) and (not EVENT_CONTROLLED or row['start_at'] is None),
-        'phase':('ended' if ended else 'waiting' if row['start_at'] is None else 'running') if EVENT_CONTROLLED else 'individual',
-        'duration':row['duration'] if EVENT_CONTROLLED else DURATION,'startAt':row['start_at'],'deadline':min(deadline,row['end_at']) if deadline is not None and row['end_at'] is not None else deadline,'published':bool(row['published']) and EVENT_CONTROLLED and ended}
-
-def proctor(c, tid):
-    return c.execute('SELECT * FROM proctor_state WHERE team_id=?',(tid,)).fetchone()
-
-def valid_session(c, team, req):
-    ps=proctor(c,team['id'])
-    return bool(ps and ps['session_token'] and secrets.compare_digest(ps['session_token'],req.session.get('play_token','')))
-
-def issue_session(c, tid):
-    token=secrets.token_urlsafe(32)
-    c.execute("INSERT INTO proctor_state(team_id,session_token) VALUES(?,?) ON CONFLICT(team_id) DO UPDATE SET session_token=excluded.session_token",(tid,token))
-    return token
-
-def require_running(c, team):
-    ps=proctor(c,team['id'])
-    if ps and ps['locked']:raise HTTPException(423,'Crew locked after three violations. Contact an organizer.')
-    event=event_view(event_row(c,' FOR SHARE'))
-    if EVENT_CONTROLLED and event['phase']!='running':raise HTTPException(403,'The competition is not running.')
-    if time.time()>=team['started']+event['duration']:raise HTTPException(403,'The voyage timer has expired.')
-    return event
-
-
-
-def hash_password(pw):
-    salt=secrets.token_bytes(16)
-    digest=hashlib.pbkdf2_hmac('sha256',pw.encode(),salt,250_000)
-    return f'{salt.hex()}:{digest.hex()}'
-
-def check_password(pw,encoded):
-    try:
-        salt,expected=encoded.split(':')
-        got=hashlib.pbkdf2_hmac('sha256',pw.encode(),bytes.fromhex(salt),250_000)
-        return hmac.compare_digest(got,bytes.fromhex(expected))
-    except (ValueError,TypeError):return False
-
-def csrf(req:Request):
-    if req.method not in ('GET','HEAD','OPTIONS'):
-        expected=req.session.get('csrf')
-        if not expected or not hmac.compare_digest(req.headers.get('x-csrf-token',''),expected):
-            raise HTTPException(403,'Session verification failed. Refresh and try again.')
-
-def need_team(req:Request):
-    tid=req.session.get('team')
-    if not tid:raise HTTPException(401,'Sign in as a crew first.')
-    with dbcon() as c:
-        t=c.execute('SELECT * FROM teams WHERE id=?',(tid,)).fetchone()
-        valid=bool(t and valid_session(c,t,req))
-    if not valid or req.session.get('team_created') != t['created']:raise HTTPException(401,'This crew session is no longer valid. Sign in again.')
+def csrf(req):
+    if not req.session.get('csrf') or not secrets.compare_digest(req.session['csrf'],req.headers.get('x-csrf-token','')):fail('Refresh and try again.',403)
+def role(req,kind):
+    if req.session.get('role')!=kind:fail('Unauthorized',401)
+def team(c,req):
+    role(req,'team'); t=c.execute('SELECT * FROM hunt_team WHERE id=?',(req.session.get('id',''),)).fetchone()
+    if not t or not secrets.compare_digest(t['token'],req.session.get('token','')):fail('Sign in again.',401)
     return t
+def active(t,e):
+    if t['locked']:fail('Team locked. Contact organizer.',423)
+    if not running(e) or t['started'] is None or t['finished'] is not None or time.time()>=min(t['started']+900,e['started']+10800):fail('Hunt not active or time expired.',403)
+def public(t,c,e):
+    stage=t['stage']; now=time.time(); live=running(e) and t['started'] is not None and t['finished'] is None and not t['locked'] and now<t['started']+900
+    out=dict(id=t['id'],name=t['name'],language=t['language'],digits=list(t['code'][:stage]),stage=stage,verified=bool(t['verified']),locked=bool(t['locked']),violations=t['violations'],wrong=t['wrong'],started=t['started'],finished=t['finished'],remaining=max(0,int(min(t['started']+900,(e['started'] or now)+10800)-now)) if t['started'] else 900,live=live,eventRunning=running(e))
+    if live:
+        out['clue']=c.execute('SELECT clue FROM hunt_station WHERE stage=?',(stage,)).fetchone()['clue']
+        if stage<5 and t['verified']:
+            q=json.loads(c.execute('SELECT payload FROM hunt_question WHERE team=? AND stage=?',(t['id'],stage)).fetchone()['payload']);out['question']={k:v for k,v in q.items() if k!='answer'}
+    return out
 
-def need_admin(req:Request):
-    if not req.session.get('admin'):raise HTTPException(403,'Organizer access required.')
-
-class Creds(BaseModel):
-    name:str=Field(min_length=3,max_length=40)
-    password:str=Field(min_length=8,max_length=100)
-    language:Literal["c","java","python","pseudo"]="python"
-class Submit(BaseModel):
-    stage:int=Field(ge=0,le=4)
-    answers:dict[str,Any]
-class Unlock(BaseModel):
-    code:str=Field(min_length=5,max_length=5)
-class AdminAuth(BaseModel):
-    password:str
-class EventAction(BaseModel):
-    action:str
-    minutes:int|None=Field(default=None,ge=1,le=180)
-
-class ResetEvent(BaseModel):
-    delete_teams:bool=False
-    confirmation:str
-
-class DeleteTeam(BaseModel):
-    team_id:int
-    confirmation:str
-
-class Violation(BaseModel):
-    event_id:str=Field(min_length=8,max_length=80)
-    reason:Literal['hidden','focus','fullscreen']
-
-class ProctorReview(BaseModel):
-    team_id:int
-    action:Literal['clear','unlock']
-
-class AdminEdit(BaseModel):
-    team_id:int
-    penalty:int=Field(ge=0,le=275)
-    disqualified:bool=False
-
-@app.middleware('http')
-async def secure_headers(request,call_next):
-    response=await call_next(request)
-    response.headers['X-Content-Type-Options']='nosniff'
-    response.headers['X-Frame-Options']='DENY'
-    response.headers['Referrer-Policy']='same-origin'
-    if request.url.path.startswith('/api/'):
-        response.headers['Cache-Control']='no-store'
-        # Read-only polls must not overwrite a newer login/logout cookie.
-        if request.url.path not in ('/api/hello','/api/login','/api/register','/api/logout','/api/admin/login') and 'set-cookie' in response.headers:
-            del response.headers['set-cookie']
-    return response
-
+def pw_hash(p):
+    salt=secrets.token_hex(16);return salt+':'+hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),250000).hex()
+def pw_ok(p,h):
+    salt,digest=h.split(':');return secrets.compare_digest(digest,hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),250000).hex())
+def session(req,**kw):
+    req.session.clear(); req.session.update(csrf=secrets.token_urlsafe(24),**kw);return {'csrf':req.session['csrf'],'role':kw['role']}
+class Login(BaseModel):
+    name:str=Field(default='',max_length=60); password:str=Field(min_length=1,max_length=128); language:Literal['c','java','python','pseudo']='python'; station:int=Field(default=0,ge=0,le=5)
+class Input(BaseModel):
+    value:str=Field(max_length=200)
+class Action(BaseModel):
+    action:str=Field(max_length=30); ids:list[str]=Field(default_factory=list,max_length=200); stage:int=Field(default=0,ge=0,le=5); label:str=Field(default='',max_length=100); clue:str=Field(default='',max_length=500); confirmation:str=''
 @app.get('/api/hello')
 def hello(req:Request):
-    if 'csrf' not in req.session:req.session['csrf']=secrets.token_urlsafe(24)
-    return {'csrf':req.session['csrf'],'serverTime':time.time()}
-
-
-def state(req):
-    tid=req.session.get('team')
+    if not req.session.get('csrf'):req.session['csrf']=secrets.token_urlsafe(24)
+    return {'csrf':req.session['csrf'],'role':req.session.get('role','')}
+@app.post('/api/register')
+def register(x:Login,req:Request):
+    csrf(req); name=x.name.strip();
+    if len(name)<2 or len(x.password)<8:fail('Team name and password (8 characters minimum) required.')
+    hashed=pw_hash(x.password)
     with dbcon() as c:
-        event=event_view(event_row(c))
-        if not tid:return {'signedIn':False,'admin':bool(req.session.get('admin')),'scenes':SCENES,'duration':event['duration'],'event':event}
-        t=c.execute('SELECT * FROM teams WHERE id=?',(tid,)).fetchone()
-        if not t or req.session.get('team_created') != t['created'] or not valid_session(c,t,req):return {'signedIn':False,'admin':bool(req.session.get('admin')),'scenes':SCENES,'duration':event['duration'],'event':event}
-        ps=proctor(c,tid)
-        done=c.execute('SELECT stage,points FROM submissions WHERE team_id=? ORDER BY stage',(tid,)).fetchall()
-        first=c.execute('SELECT payload FROM allocations WHERE team_id=? AND stage=0',(tid,)).fetchone()
-        current=c.execute('SELECT payload FROM allocations WHERE team_id=? AND stage=?',(tid,t['stage'])).fetchone()
-        draft=c.execute('SELECT answers FROM drafts WHERE team_id=? AND stage=?',(tid,t['stage'])).fetchone()
-    keys=[{'stage':v['stage'],'digit':t['combo'][v['stage']],**({'points':v['points']} if SHOW_TEAM_SCORES else {})} for v in done]
-    challenge=public_case(json.loads(current['payload'])) if current and not t['disqualified'] and not ps['locked'] and event['phase'] in ('individual','running') and time.time()<t['started']+event['duration'] else None
-    return {'signedIn':True,'violations':ps['violations'],'locked':bool(ps['locked']),'autoPenalty':ps['auto_penalty'],'draft':json.loads(draft['answers']) if draft else {},'language':json.loads(first['payload']).get('language','python') if first else 'python','name':t['name'],'admin':bool(req.session.get('admin')),'stage':t['stage'],
-      **({'score':t['score'],'penalty':t['penalty'],'netScore':max(0,t['score']-t['penalty'])} if SHOW_TEAM_SCORES else {}),
-      'disqualified':bool(t['disqualified']),'unlocked':bool(t['unlocked']),
-      'started':None if event['phase']=='waiting' else t['started'],'finished':t['finished'],'duration':event['duration'],'event':event,
-      'vaultPuzzle':bool(first and json.loads(first['payload']).get('version')==3),'vaultReverse':bool(first and json.loads(first['payload']).get('version') in (2,3)),'serverTime':time.time(),'keys':keys,'challenge':challenge,'scenes':SCENES,
-      'expired':event['phase']=='ended' or (event['phase']!='waiting' and time.time()>=t['started']+event['duration'])}
-
-@app.get('/api/state')
-def read_state(req:Request):return state(req)
-
-@app.post('/api/register',dependencies=[Depends(csrf)])
-def register(body:Creds,req:Request):
-    name=body.name.strip()
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._\-]{2,39}',name):raise HTTPException(400,'Team name: 3–40 letters, numbers, spaces, dots, underscores or hyphens.')
-    password_hash=hash_password(body.password)
-    now=time.time()
-    combo=''.join(str(secrets.randbelow(10)) for _ in range(5))
+        e=event(c,True)
+        if not e['opened'] or e['ended'] is not None or (e['started'] is not None and not running(e)):fail('Registration closed.')
+        if c.execute('SELECT id FROM hunt_team WHERE lower(name)=lower(?)',(name,)).fetchone():fail('Team name already exists.')
+        tid=secrets.token_hex(5);token=secrets.token_urlsafe(32)
+        while True:
+            code=str(10000+secrets.randbelow(90000))
+            if not c.execute('SELECT id FROM hunt_team WHERE code=?',(code,)).fetchone():break
+        c.execute('INSERT INTO hunt_team(id,name,password,language,code,token) VALUES(?,?,?,?,?,?)',(tid,name,hashed,x.language,code,token))
+        for st in range(5):
+            for _ in range(3000):
+                seed=secrets.randbits(64); q=question(st,seed,x.language); canonical=question(st,seed,'pseudo'); canonical.pop('options',None); fp=hashlib.sha256(json.dumps(canonical,sort_keys=True).encode()).hexdigest()
+                if not c.execute('SELECT fingerprint FROM hunt_question WHERE fingerprint=?',(fp,)).fetchone():break
+            else:fail('Question capacity exhausted.',503)
+            c.execute('INSERT INTO hunt_question VALUES(?,?,?,?)',(tid,st,fp,json.dumps(q)))
+        log(c,tid,'register');return session(req,role='team',id=tid,token=token)
+@app.post('/api/login')
+def login(x:Login,req:Request):
+    csrf(req)
     with dbcon() as c:
-        try:
-            c.execute('BEGIN IMMEDIATE')
-            event=event_view(event_row(c,' FOR SHARE'))
-            if not event['registrationOpen']:raise HTTPException(403,'Registration is closed.')
-            cur=c.execute('INSERT INTO teams(name,password_hash,created,started,combo) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id',(name,password_hash,now,now,combo))
-            row=cur.fetchone()
-            if not row: raise HTTPException(409,'Crew name already taken. Try signing in.')
-            tid=row['id']
-            # Unique visible-case fingerprint, not just a random opaque ID.
-            for stage in range(5):
-                for retry in range(200):
-                    seed=secrets.randbits(60)
-                    case=generate(stage,seed,body.language)
-                    result=c.execute('INSERT INTO allocations(team_id,stage,fingerprint,payload) VALUES(?,?,?,?) ON CONFLICT DO NOTHING',(tid,stage,fingerprint(case),json.dumps(case)))
-                    if not result.rowcount: continue
-                    hashes=question_fingerprints(case)
-                    inserted=0
-                    for digest in sorted(hashes):
-                        inserted+=c.execute('INSERT INTO question_allocations(fingerprint,team_id,stage) VALUES(?,?,?) ON CONFLICT DO NOTHING',(digest,tid,stage)).rowcount
-                    if inserted==10: break
-                    c.execute('DELETE FROM question_allocations WHERE team_id=? AND stage=?',(tid,stage))
-                    c.execute('DELETE FROM allocations WHERE team_id=? AND stage=?',(tid,stage))
-                else:raise ValueError('Unique question supply is exhausted.')
-            play_token=issue_session(c,tid)
-            c.commit()
-        except sqlite3.IntegrityError:raise HTTPException(409,'Crew name already taken. Try signing in.')
-        except ValueError:raise HTTPException(503,'Could not allocate unique cases. Contact the organizers.')
-    req.session.clear()
-    req.session.update({'team':tid,'team_created':now,'play_token':play_token,'csrf':secrets.token_urlsafe(24)})
-    return {'state':state(req),'csrf':req.session['csrf']}
-
-@app.post('/api/login',dependencies=[Depends(csrf)])
-def login(body:Creds,req:Request):
-    with dbcon() as c:t=c.execute('SELECT * FROM teams WHERE lower(name)=lower(?)',(body.name.strip(),)).fetchone()
-    if not t or not check_password(body.password,t['password_hash']):raise HTTPException(401,'Invalid crew name or password.')
+        event(c,True);t=c.execute('SELECT * FROM hunt_team WHERE lower(name)=lower(?)',(x.name.strip(),)).fetchone()
+        if not t or not pw_ok(x.password,t['password']):fail('Invalid credentials.',401)
+        token=secrets.token_urlsafe(32);c.execute('UPDATE hunt_team SET token=? WHERE id=?',(token,t['id']));return session(req,role='team',id=t['id'],token=token)
+@app.post('/api/admin/login')
+def admin_login(x:Login,req:Request):
+    csrf(req)
+    if not ADMIN_PASSWORD or not secrets.compare_digest(x.password,ADMIN_PASSWORD):fail('Invalid credentials.',401)
+    return session(req,role='admin')
+@app.post('/api/volunteer/login')
+def volunteer_login(x:Login,req:Request):
+    csrf(req)
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE'); current=lock_team(c,t['id'])
-        if not current or current['created']!=t['created']:raise HTTPException(401,'Crew account no longer exists.')
-        play_token=issue_session(c,t['id'])
-    req.session.clear();req.session.update({'team':t['id'],'team_created':t['created'],'play_token':play_token,'csrf':secrets.token_urlsafe(24)})
-    return {'state':state(req),'csrf':req.session['csrf']}
-
-@app.post('/api/logout',dependencies=[Depends(csrf)])
+        s=c.execute('SELECT secret FROM hunt_station WHERE stage=?',(x.station,)).fetchone()
+        if not secrets.compare_digest(s['secret'],x.password):fail('Invalid station credentials.',401)
+        return session(req,role='volunteer',station=x.station,credential=hashlib.sha256(x.password.encode()).hexdigest())
+def station_role(c,req):
+    role(req,'volunteer'); st=req.session['station'];s=c.execute('SELECT * FROM hunt_station WHERE stage=?',(st,)).fetchone()
+    if not secrets.compare_digest(hashlib.sha256(s['secret'].encode()).hexdigest(),req.session.get('credential','')):fail('Station session expired.',401)
+    return st
+@app.post('/api/logout')
 def logout(req:Request):
-    if req.session.get('team') and req.session.get('play_token'):
-        with dbcon() as c:c.execute("UPDATE proctor_state SET session_token='' WHERE team_id=? AND session_token=?",(req.session['team'],req.session['play_token']))
-    req.session.clear();req.session['csrf']=secrets.token_urlsafe(24)
-    return {'ok':True,'csrf':req.session['csrf']}
-
-@app.post('/api/proctor/report',dependencies=[Depends(csrf)])
-def report_violation(body:Violation,req:Request,t=Depends(need_team)):
+    csrf(req);req.session.clear();req.session['csrf']=secrets.token_urlsafe(24);return {'csrf':req.session['csrf'],'role':''}
+@app.get('/api/state')
+def state(req:Request):
+    with dbcon() as c:return public(team(c,req),c,event(c))
+@app.post('/api/verify')
+def verify(x:Input,req:Request):
+    csrf(req)
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE');event=event_view(event_row(c,' FOR SHARE'));team=lock_team(c,t['id'])
-        if not team or not valid_session(c,team,req):raise HTTPException(401,'Session replaced.')
-        ps=proctor(c,team['id'])
-        if event['phase'] in ('running','individual') and time.time()<team['started']+event['duration'] and not team['unlocked'] and not team['disqualified'] and not ps['locked']:
-            now=time.time()
-            latest=c.execute('SELECT MAX(at) AS last_at FROM proctor_events WHERE team_id=?',(team['id'],)).fetchone()['last_at']
-            if latest is None or now-latest>=3:
-                inserted=c.execute('INSERT INTO proctor_events(team_id,event_id,reason,at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING',(team['id'],body.event_id,body.reason,now)).rowcount
-                if inserted:
-                    count=ps['violations']+1; penalty=5 if count==2 else 0
-                    c.execute('UPDATE proctor_state SET violations=?,locked=?,auto_penalty=auto_penalty+? WHERE team_id=?',(count,int(count>=3),penalty,team['id']))
-                    c.execute('UPDATE teams SET penalty=penalty+? WHERE id=?',(penalty,team['id']))
-        ps=proctor(c,team['id'])
-        return {'violations':ps['violations'],'locked':bool(ps['locked']),'autoPenalty':ps['auto_penalty']}
-
-@app.get('/api/admin/proctor/{team_id}',dependencies=[Depends(need_admin)])
-def proctor_history(team_id:int):
-    with dbcon() as c:return [dict(r) for r in c.execute('SELECT event_id,reason,at FROM proctor_events WHERE team_id=? ORDER BY at',(team_id,)).fetchall()]
-
-@app.post('/api/admin/proctor',dependencies=[Depends(csrf),Depends(need_admin)])
-def review_proctor(body:ProctorReview):
+        e=event(c,True);t=team(c,req);active(t,e)
+        if t['verified']:return public(t,c,e)
+        if not t['pin'] or t['pin_until']<time.time() or t['pin_attempts']>=5:fail('Ask volunteer for a fresh PIN.')
+        if not secrets.compare_digest(t['pin'],x.value.strip()):
+            c.execute('UPDATE hunt_team SET pin_attempts=pin_attempts+1 WHERE id=?',(t['id'],));c.commit();fail('Incorrect PIN.')
+        c.execute('UPDATE hunt_team SET verified=1,pin=NULL,pin_until=NULL WHERE id=?',(t['id'],));log(c,t['id'],'arrival',str(t['stage']));return public(team(c,req),c,e)
+@app.post('/api/answer')
+def answer(x:Input,req:Request):
+    csrf(req)
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE');event_row(c,' FOR SHARE');team=lock_team(c,body.team_id)
-        if not team:raise HTTPException(404,'Crew not found.')
-        ps=proctor(c,body.team_id)
-        if not ps:return {'ok':True}
-        if body.action=='clear':
-            c.execute('UPDATE teams SET penalty=CASE WHEN penalty>=? THEN penalty-? ELSE 0 END WHERE id=?',(ps['auto_penalty'],ps['auto_penalty'],body.team_id))
-            c.execute('UPDATE proctor_state SET violations=0,locked=0,auto_penalty=0 WHERE team_id=?',(body.team_id,))
-        else:c.execute('UPDATE proctor_state SET violations=CASE WHEN violations>=3 THEN 2 ELSE violations END,locked=0 WHERE team_id=?',(body.team_id,))
-        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'proctor_'+body.action,str(body.team_id)))
-    return {'ok':True}
-
-@app.post('/api/draft',dependencies=[Depends(csrf)])
-def save_draft(body:Submit,req:Request,t=Depends(need_team)):
+        e=event(c,True);t=team(c,req);active(t,e)
+        if not t['verified'] or t['stage']>=5:fail('Verify current checkpoint first.')
+        q=json.loads(c.execute('SELECT payload FROM hunt_question WHERE team=? AND stage=?',(t['id'],t['stage'])).fetchone()['payload'])
+        if x.value.strip().casefold()!=q['answer'].casefold():
+            c.execute('UPDATE hunt_team SET wrong=wrong+1 WHERE id=?',(t['id'],));log(c,t['id'],'wrong',str(t['stage']));c.commit();fail('Incorrect answer. 15-second penalty applied.')
+        c.execute('UPDATE hunt_team SET stage=stage+1,verified=0,pin=NULL,pin_until=NULL WHERE id=?',(t['id'],));log(c,t['id'],'correct',str(t['stage']));return public(team(c,req),c,e)
+@app.post('/api/finish')
+def finish(x:Input,req:Request):
+    csrf(req)
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE');event_row(c,' FOR SHARE');team=lock_team(c,t['id'])
-        if not team or team['created']!=req.session.get('team_created') or not valid_session(c,team,req) or team['stage']!=body.stage or team['disqualified']:raise HTTPException(409,'No active trial.')
-        require_running(c,team)
-        case=json.loads(c.execute('SELECT payload FROM allocations WHERE team_id=? AND stage=?',(team['id'],body.stage)).fetchone()['payload'])
-        answers={q['id']:str(body.answers[q['id']])[:150] for q in case['questions'] if q['id'] in body.answers}
-        c.execute('INSERT INTO drafts(team_id,stage,answers) VALUES(?,?,?) ON CONFLICT(team_id,stage) DO UPDATE SET answers=excluded.answers',(team['id'],body.stage,json.dumps(answers)))
-    return {'ok':True}
-
-def finalize_drafts(c,event):
-    if event['phase']!='ended':return
-    rows=c.execute('SELECT d.team_id,d.stage,d.answers,a.payload FROM drafts d JOIN teams t ON t.id=d.team_id AND t.stage=d.stage JOIN allocations a ON a.team_id=d.team_id AND a.stage=d.stage WHERE t.disqualified=0').fetchall()
-    for r in rows:
-        points=mark(json.loads(r['payload']),json.loads(r['answers']))
-        cur=c.execute('INSERT INTO submissions(team_id,stage,answers,points,at) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING',(r['team_id'],r['stage'],r['answers'],points,event['deadline'] or time.time()))
-        if cur.rowcount:c.execute('UPDATE teams SET score=score+?,stage=stage+1 WHERE id=?',(points,r['team_id']))
-    c.execute('DELETE FROM drafts')
-
-@app.post('/api/submit',dependencies=[Depends(csrf)])
-def submit(body:Submit,req:Request,t=Depends(need_team)):
-    now=time.time()
+        e=event(c,True);t=team(c,req);active(t,e)
+        if t['stage']!=5 or not t['verified']:fail('Complete all checkpoints and verify final arrival.')
+        if not secrets.compare_digest(t['code'],x.value.strip()):fail('Incorrect treasure code.')
+        c.execute('UPDATE hunt_team SET finished=? WHERE id=?',(time.time(),t['id']));log(c,t['id'],'finish');return public(team(c,req),c,e)
+@app.post('/api/violation')
+def violation(x:Input,req:Request):
+    csrf(req)
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE')
-        event_row(c,' FOR SHARE')
-        current=lock_team(c,t['id'])
-        now=time.time()
-        if not current or current['created'] != req.session.get('team_created') or not valid_session(c,current,req):raise HTTPException(401,'Crew session no longer valid.')
-        if current['disqualified'] or current['stage']>=5:raise HTTPException(403,'No active stage.')
-        require_running(c,current)
-        if body.stage!=current['stage']:raise HTTPException(409,'This stage was already completed. Refresh the page.')
-        allocated=c.execute('SELECT payload FROM allocations WHERE team_id=? AND stage=?',(t['id'],body.stage)).fetchone()
-        if not allocated:raise HTTPException(404,'No assigned case found.')
-        case=json.loads(allocated['payload']);earned=mark(case,body.answers)
-        c.execute('INSERT INTO submissions(team_id,stage,answers,points,at) VALUES(?,?,?,?,?)',(t['id'],body.stage,json.dumps({k:str(v)[:150] for k,v in body.answers.items()}),earned,now))
-        c.execute('DELETE FROM drafts WHERE team_id=? AND stage=?',(t['id'],body.stage))
-        c.execute('UPDATE teams SET stage=stage+1,score=score+?, finished=CASE WHEN stage=4 THEN ? ELSE finished END WHERE id=?',(earned,now,t['id']))
-        c.commit()
-    return {**({'earned':earned} if SHOW_TEAM_SCORES else {}),'key':t['combo'][body.stage],'state':state(req)}
-
-@app.post('/api/unlock',dependencies=[Depends(csrf)])
-def unlock(body:Unlock,req:Request,t=Depends(need_team)):
+        e=event(c,True);t=team(c,req)
+        if running(e) and t['started'] and time.time()<t['started']+900 and t['verified'] and t['stage']<5 and not t['finished'] and not t['locked'] and time.time()-t['last_violation']>=3:
+            count=t['violations']+1;c.execute('UPDATE hunt_team SET violations=?,locked=?,last_violation=? WHERE id=?',(count,int(count>=3),time.time(),t['id']));log(c,t['id'],'violation',x.value)
+        return public(team(c,req),c,e)
+@app.get('/api/volunteer/teams')
+def volunteer_teams(req:Request):
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE')
-        event_row(c,' FOR SHARE')
-        t=lock_team(c,t['id'])
-        if not t or t['created'] != req.session.get('team_created') or not valid_session(c,t,req):raise HTTPException(401,'Crew session no longer valid.')
-        if t['disqualified'] or t['stage']!=5:raise HTTPException(403,'Complete all five trials first.')
-        if not t['unlocked']:
-            require_running(c,t)
-            if t['unlock_failures']>=5:raise HTTPException(429,'Too many incorrect combinations. Ask an organizer.')
-            first=c.execute('SELECT payload FROM allocations WHERE team_id=? AND stage=0',(t['id'],)).fetchone()
-            reverse=bool(first and json.loads(first['payload']).get('version') in (2,3))
-            version=json.loads(first['payload']).get('version',1) if first else 1
-            expected=''.join(str((int(t['combo'][i])+i+1)%10) for i in (2,0,4,1,3)) if version==3 else t['combo'][::-1] if reverse else t['combo']
-            if not hmac.compare_digest(body.code,expected):
-                c.execute('UPDATE teams SET unlock_failures=unlock_failures+1 WHERE id=?',(t['id'],));c.commit()
-                raise HTTPException(400,'Wrong combination. Follow the vault inscription.')
-            c.execute('UPDATE teams SET unlocked=1,score=score+?,finished=? WHERE id=?',(25 if version==3 else 0,time.time(),t['id']));c.commit()
-    return state(req)
-
-@app.get('/api/leaderboard')
-def leaderboard(req:Request):
+        st=station_role(c,req);e=event(c);return {'stage':st,'teams':[dict(id=t['id'],name=t['name']) for t in c.execute('SELECT * FROM hunt_team WHERE stage=? AND verified=0 AND locked=0 AND finished IS NULL AND started IS NOT NULL',(st,)).fetchall() if running(e) and time.time()<t['started']+900]}
+@app.post('/api/volunteer/pin')
+def pin(x:Input,req:Request):
+    csrf(req)
     with dbcon() as c:
-        if not req.session.get('admin') and not event_view(event_row(c))['published']:raise HTTPException(403,'Organizer access required until results are published.')
-        rows=c.execute('''SELECT name,score,stage,penalty,started,finished,unlocked FROM teams WHERE disqualified=0
-          ORDER BY CASE WHEN score-penalty<0 THEN 0 ELSE score-penalty END DESC, CASE WHEN finished IS NULL THEN 1 ELSE 0 END, (finished-started) ASC,created ASC,id ASC''').fetchall()
-    return [{'rank':i+1,'name':t['name'],'score':max(0,t['score']-t['penalty']),'stage':t['stage'],
-             'unlocked':bool(t['unlocked']),'seconds':round(t['finished']-t['started']) if t['finished'] else None} for i,t in enumerate(rows)]
-
-@app.post('/api/admin/login',dependencies=[Depends(csrf)])
-def admin_login(body:AdminAuth,req:Request):
-    if not ADMIN_PASSWORD:raise HTTPException(503,'Set ADMIN_PASSWORD on the server first.')
-    if not secrets.compare_digest(body.password,ADMIN_PASSWORD):raise HTTPException(401,'Incorrect password.')
-    req.session.clear();req.session.update({'admin':True,'csrf':secrets.token_urlsafe(24)})
-    return {'ok':True,'csrf':req.session['csrf']}
-
-@app.get('/api/admin/teams',dependencies=[Depends(need_admin)])
-def admin_teams():
+        e=event(c,True);st=station_role(c,req);t=c.execute('SELECT * FROM hunt_team WHERE id=?',(x.value,)).fetchone()
+        if not t or t['stage']!=st or t['verified']:fail('Team not eligible here.')
+        active(t,e);p=f'{secrets.randbelow(10000):04d}';c.execute('UPDATE hunt_team SET pin=?,pin_until=?,pin_attempts=0 WHERE id=?',(p,time.time()+90,t['id']));log(c,t['id'],'pin issued',str(st));return {'pin':p,'expiresIn':90}
+@app.get('/api/admin/state')
+def admin_state(req:Request):
+    role(req,'admin')
     with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE')
-        finalize_drafts(c,event_view(event_row(c,' FOR UPDATE')))
-        rows=c.execute('SELECT id,name,score,stage,penalty,started,finished,disqualified,unlocked FROM teams ORDER BY disqualified ASC, CASE WHEN score-penalty<0 THEN 0 ELSE score-penalty END DESC, CASE WHEN finished IS NULL THEN 1 ELSE 0 END, finished-started ASC,created ASC,id ASC').fetchall()
-        marks=c.execute('SELECT team_id,stage,points FROM submissions ORDER BY stage').fetchall()
-        languages={r['team_id']:json.loads(r['payload']).get('language','python') for r in c.execute('SELECT team_id,payload FROM allocations WHERE stage=0').fetchall()}
-        event=event_view(event_row(c))
-        security={r['team_id']:dict(r) for r in c.execute('SELECT * FROM proctor_state').fetchall()}
-    by_team={}
-    for m in marks: by_team.setdefault(m['team_id'],{})[m['stage']]=m['points']
-    now=time.time();rank=0;result=[]
-    for r in rows:
-        t=dict(r)
-        ps=security.get(t['id'],{})
-        t.update(violations=ps.get('violations',0),locked=bool(ps.get('locked',0)),autoPenalty=ps.get('auto_penalty',0))
-        if not t['disqualified']: rank+=1
-        t.update(language=languages.get(t['id'],'python'),rank=None if t['disqualified'] else rank,netScore=max(0,t['score']-t['penalty']),
-            stageScores=[by_team.get(t['id'],{}).get(i) for i in range(5)],
-            remaining=event['duration'] if event['phase']=='waiting' else 0 if event['phase']=='ended' else max(0,round(t['started']+event['duration']-now)),
-            seconds=round(t['finished']-t['started']) if t['finished'] is not None else None)
-        result.append(t)
-    return result
-
-@app.get('/api/admin/questions/{team_id}',dependencies=[Depends(need_admin)])
-def admin_questions(team_id:int):
+        e=event(c); rows=[]
+        for t in c.execute('SELECT * FROM hunt_team').fetchall():
+            d={k:t[k] for k in ('id','name','language','code','stage','started','finished','wrong','violations','locked','verified')};d['adjusted']=round(t['finished']-t['started']+15*t['wrong'],2) if t['finished'] else None;rows.append(d)
+        rows.sort(key=lambda t:(t['finished'] is None,-t['stage'],t['adjusted'] if t['adjusted'] is not None else float('inf'),t['name']))
+        return {'event':dict(e),'running':running(e),'teams':rows,'stations':[dict(s) for s in c.execute('SELECT * FROM hunt_station ORDER BY stage').fetchall()]}
+@app.post('/api/admin/action')
+def admin_action(x:Action,req:Request):
+    csrf(req);role(req,'admin')
     with dbcon() as c:
-        team=c.execute('SELECT name FROM teams WHERE id=?',(team_id,)).fetchone()
-        if not team:raise HTTPException(404,'Crew not found.')
-        rows=c.execute('SELECT payload FROM allocations WHERE team_id=? ORDER BY stage',(team_id,)).fetchall()
-    return JSONResponse({'team':team['name'],'cases':[json.loads(r['payload']) for r in rows]},headers={'Cache-Control':'no-store'})
-
-@app.get('/api/admin/event',dependencies=[Depends(need_admin)])
-def get_event():
-    with dbcon() as c:return event_view(event_row(c))
-
-@app.post('/api/admin/event',dependencies=[Depends(csrf),Depends(need_admin)])
-def update_event(body:EventAction):
-    if not EVENT_CONTROLLED:raise HTTPException(409,'Enable EVENT_CONTROLLED=1 before using event controls.')
-    with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE')
-        row=event_row(c,' FOR UPDATE');event=event_view(row);action=body.action
-        if action=='duration' and event['phase']=='waiting' and body.minutes is not None:
-            c.execute('UPDATE event_settings SET duration=? WHERE id=1',(body.minutes*60,))
-        elif action in ('open','close') and event['phase']=='waiting':
-            c.execute('UPDATE event_settings SET registration_open=? WHERE id=1',(int(action=='open'),))
-        elif action=='start' and event['phase']=='waiting':
-            if c.execute('SELECT id FROM teams WHERE stage>0 LIMIT 1').fetchone():raise HTTPException(409,'Existing gameplay found. Use a fresh event database.')
-            if c.execute('SELECT team_id FROM allocations WHERE team_id NOT IN (SELECT team_id FROM question_allocations GROUP BY team_id HAVING COUNT(*)=50) LIMIT 1').fetchone():raise HTTPException(409,'Legacy question sets detected. Export results and reset with DELETE ALL CREWS before starting the upgraded event.')
-            now=time.time();c.execute('UPDATE teams SET started=?',(now,))
-            c.execute('UPDATE event_settings SET start_at=?,registration_open=0 WHERE id=1',(now,))
-        elif action=='end' and event['phase']=='running':
-            c.execute('UPDATE event_settings SET end_at=? WHERE id=1',(time.time(),))
-        elif action in ('publish','unpublish') and event['phase']=='ended':
-            finalize_drafts(c,event)
-            c.execute('UPDATE event_settings SET published=? WHERE id=1',(int(action=='publish'),))
-        else:raise HTTPException(409,'This action is not available in the current event phase.')
-        if action=='end':finalize_drafts(c,event_view(event_row(c)))
-        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'event_'+action,json.dumps(body.model_dump())))
-        return event_view(event_row(c))
-
-@app.post('/api/admin/reset',dependencies=[Depends(csrf),Depends(need_admin)])
-def reset_event(body:ResetEvent):
-    if not EVENT_CONTROLLED:raise HTTPException(409,'Controlled event mode is required.')
-    if body.confirmation != 'RESET':raise HTTPException(400,'Type RESET to confirm.')
-    with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE')
-        row=event_row(c,' FOR UPDATE')
-        if event_view(row)['phase']=='running':raise HTTPException(409,'End the competition before resetting.')
-        c.execute('DELETE FROM proctor_events')
-        c.execute('UPDATE proctor_state SET violations=0,locked=0,auto_penalty=0')
-        c.execute('DELETE FROM drafts')
-        c.execute('DELETE FROM submissions')
-        if body.delete_teams:
-            c.execute('DELETE FROM allocations')
-            c.execute('DELETE FROM teams')
-        else:
-            c.execute('UPDATE teams SET stage=0,score=0,penalty=0,finished=NULL,unlocked=0,disqualified=0,unlock_failures=0,started=?',(time.time(),))
-        c.execute('UPDATE event_settings SET registration_open=1,start_at=NULL,end_at=NULL,published=0 WHERE id=1')
-        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'event_reset',json.dumps({'delete_teams':body.delete_teams})))
-        return event_view(event_row(c))
-
-@app.post('/api/admin/delete-team',dependencies=[Depends(csrf),Depends(need_admin)])
-def delete_team(body:DeleteTeam):
-    if body.confirmation != 'DELETE':raise HTTPException(400,'Type DELETE to confirm.')
-    with dbcon() as c:
-        c.execute('BEGIN IMMEDIATE')
-        event=event_view(event_row(c,' FOR UPDATE'))
-        if event['phase'] not in ('waiting','ended'):raise HTTPException(409,'End the competition before deleting crews.')
-        team=lock_team(c,body.team_id)
-        if not team:raise HTTPException(404,'Crew not found.')
-        c.execute('DELETE FROM drafts WHERE team_id=?',(body.team_id,))
-        c.execute('DELETE FROM submissions WHERE team_id=?',(body.team_id,))
-        c.execute('DELETE FROM allocations WHERE team_id=?',(body.team_id,))
-        c.execute('DELETE FROM teams WHERE id=?',(body.team_id,))
-        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'team_delete',json.dumps({'team_id':body.team_id,'name':team['name']})))
-    return {'ok':True}
-
-@app.post('/api/admin/update',dependencies=[Depends(csrf),Depends(need_admin)])
-def admin_update(body:AdminEdit):
-    with dbcon() as c:
-        change=c.execute('UPDATE teams SET penalty=?,disqualified=? WHERE id=?',(body.penalty,int(body.disqualified),body.team_id))
-        if change.rowcount==0:raise HTTPException(404,'Crew not found.')
-        c.execute('INSERT INTO audit(at,action,target) VALUES(?,?,?)',(time.time(),'team_edit',json.dumps(body.model_dump())))
-    return {'ok':True}
-
-@app.get('/api/admin/export',dependencies=[Depends(need_admin)])
-def export():
-    rows=admin_teams()
-    out=io.StringIO();w=csv.writer(out)
-    w.writerow(['Rank','Crew','Language','Raw score','Penalty','Net score','Stages','Trial 1','Trial 2','Trial 3','Trial 4','Trial 5','Seconds','Disqualified','Unlocked','Violations','Locked','Automatic penalty'])
-    for t in rows:
-        w.writerow([t['rank'],t['name'],t['language'],t['score'],t['penalty'],t['netScore'],t['stage'],*t['stageScores'],t['seconds'],t['disqualified'],t['unlocked'],t['violations'],t['locked'],t['autoPenalty']])
-    return StreamingResponse(iter([out.getvalue()]),headers={'Content-Disposition':'attachment; filename=dabs_scores.csv'},media_type='text/csv')
-
+        e=event(c,True); a=x.action
+        if a=='start':
+            if e['started'] is not None:fail('Reset first.')
+            c.execute('UPDATE hunt_event SET started=?,opened=0 WHERE id=1',(time.time(),))
+        elif a=='end':c.execute('UPDATE hunt_event SET ended=?,opened=0 WHERE id=1',(time.time(),))
+        elif a=='release':
+            if not running(e):fail('Start event first.')
+            for tid in x.ids:c.execute('UPDATE hunt_team SET started=? WHERE id=? AND started IS NULL',(time.time(),tid))
+        elif a=='station':
+            if running(e):fail('Configure clues before starting.')
+            if not x.label.strip() or not x.clue.strip():fail('Location and clue required.')
+            c.execute('UPDATE hunt_station SET label=?,clue=? WHERE stage=?',(x.label,x.clue,x.stage))
+        elif a=='rotate':c.execute('UPDATE hunt_station SET secret=? WHERE stage=?',(secrets.token_urlsafe(18),x.stage))
+        elif a in ('unlock','clear','lock'):
+            for tid in x.ids:
+                if a=='unlock':c.execute('UPDATE hunt_team SET locked=0,violations=2 WHERE id=?',(tid,))
+                elif a=='clear':c.execute('UPDATE hunt_team SET locked=0,violations=0 WHERE id=?',(tid,))
+                else:c.execute('UPDATE hunt_team SET locked=1 WHERE id=?',(tid,))
+        elif a=='registration':c.execute('UPDATE hunt_event SET opened=? WHERE id=1',(0 if e['opened'] else 1,))
+        elif a=='reset':
+            if running(e) or x.confirmation!='RESET':fail('End event and confirm RESET.')
+            c.execute('DELETE FROM hunt_team');c.execute('DELETE FROM hunt_log');c.execute('UPDATE hunt_event SET opened=1,started=NULL,ended=NULL WHERE id=1')
+        else:fail('Unknown action.')
+        log(c,None,'admin '+a,json.dumps(x.ids));return {'ok':True}
+@app.get('/api/admin/export')
+def export(req:Request):
+    d=admin_state(req); out=io.StringIO();fields=['id','name','language','code','stage','started','finished','wrong','violations','locked','verified','adjusted'];w=csv.DictWriter(out,fieldnames=fields);w.writeheader()
+    for t in d['teams']:
+        if t['name'].startswith(('=','+','-','@','\t','\r')):t['name']="'"+t['name']
+        w.writerow(t)
+    return StreamingResponse(iter([out.getvalue()]),media_type='text/csv',headers={'Content-Disposition':'attachment; filename=hunt-results.csv'})
+@app.get('/api/admin/log')
+def audit(req:Request):
+    role(req,'admin')
+    with dbcon() as c:return [dict(r) for r in c.execute('SELECT * FROM hunt_log ORDER BY at DESC LIMIT 1000').fetchall()]
 @app.get('/health')
 def health():
-    try:
-        with dbcon() as c:c.execute('SELECT 1').fetchone()
-    except Exception:raise HTTPException(503,'Database unavailable.')
-    return {'status':'ok','database':'postgresql' if DATABASE_URL else 'sqlite','serverTime':time.time()}
-
-FRONT=ROOT.parent/'frontend'/'dist'
-if FRONT.exists():
-    app.mount('/assets',StaticFiles(directory=str(FRONT/'assets')),name='assets')
-    @app.get('/{path:path}',include_in_schema=False)
-    def frontend(path:str):
-        if path.startswith('api/'):raise HTTPException(404)
-        file=FRONT/path
-        if file.exists() and file.is_file() and FRONT in file.resolve().parents:return FileResponse(file)
-        return FileResponse(FRONT/'index.html')
+    with dbcon() as c:c.execute('SELECT 1');return {'ok':True,'database':'postgres' if DATABASE_URL else 'sqlite','version':'4.0'}
